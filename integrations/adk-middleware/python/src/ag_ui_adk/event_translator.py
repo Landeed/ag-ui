@@ -833,13 +833,17 @@ class EventTranslator:
                             tool_call_name=fc.name,
                             parent_message_id=None
                         )
-                        if hasattr(fc, 'args') and fc.args:
-                            args_str = serialize_tool_args(fc.args)
-                            yield ToolCallArgsEvent(
-                                type=EventType.TOOL_CALL_ARGS,
-                                tool_call_id=fc.id,
-                                delta=args_str
-                            )
+                        # Always emit TOOL_CALL_ARGS. Empty / missing args still
+                        # need a "{}" delta so the FE accumulator parses to {}
+                        # not "" — JSON.parse("") in @copilotkitnext/core's
+                        # executeToolHandler throws "Unexpected end of JSON input"
+                        # and the tool result becomes "Error: …".
+                        args_str = serialize_tool_args(fc.args) if hasattr(fc, 'args') and fc.args else "{}"
+                        yield ToolCallArgsEvent(
+                            type=EventType.TOOL_CALL_ARGS,
+                            tool_call_id=fc.id,
+                            delta=args_str
+                        )
 
                         # Emit TOOL_CALL_END
                         yield ToolCallEndEvent(
@@ -908,15 +912,17 @@ class EventTranslator:
                 parent_message_id=parent_message_id
             )
 
-            # Emit TOOL_CALL_ARGS if we have arguments
-            if hasattr(func_call, 'args') and func_call.args:
-                args_str = serialize_tool_args(func_call.args)
-
-                yield ToolCallArgsEvent(
-                    type=EventType.TOOL_CALL_ARGS,
-                    tool_call_id=tool_call_id,
-                    delta=args_str
-                )
+            # Always emit TOOL_CALL_ARGS. Empty / missing args still need a
+            # "{}" delta so the FE accumulator parses to {} not "" —
+            # JSON.parse("") in @copilotkitnext/core's executeToolHandler
+            # throws "Unexpected end of JSON input" and the tool result
+            # becomes "Error: …".
+            args_str = serialize_tool_args(func_call.args) if hasattr(func_call, 'args') and func_call.args else "{}"
+            yield ToolCallArgsEvent(
+                type=EventType.TOOL_CALL_ARGS,
+                tool_call_id=tool_call_id,
+                delta=args_str
+            )
 
             # Emit TOOL_CALL_END
             yield ToolCallEndEvent(
