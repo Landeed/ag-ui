@@ -12,6 +12,11 @@ Root cause: Two bugs combined to cause the failure:
    processed), there was no fallback to extract the latest user message from
    input.messages.
 
+NOTE: the caller-level input.messages fallback from fix (2) was later removed —
+an all-processed body is a duplicate POST and run() completes it as an empty
+no-op run. _convert_latest_message keeps its helper-level fallback, which the
+fallback test below exercises.
+
 See: https://github.com/ag-ui-protocol/ag-ui/issues/769
 """
 
@@ -559,6 +564,40 @@ class TestMultiTurnFallbackBehavior:
         assert result is not None
         assert result.role == "user"
         assert result.parts[0].text == "Second message - should be extracted"
+
+    @pytest.mark.asyncio
+    async def test_all_processed_body_noops_instead_of_reexecuting(
+        self, adk_agent
+    ):
+        """An all-processed body is a duplicate POST — run() must emit an
+        empty completed run, not re-execute the latest user message."""
+        thread_id = "test_all_processed_noop"
+        app_name = "test_app"
+
+        adk_agent._session_manager.mark_messages_processed(
+            app_name, thread_id, ["msg_1", "msg_2", "msg_3"]
+        )
+
+        run_input = RunAgentInput(
+            thread_id=thread_id,
+            run_id="run_duplicate",
+            messages=[
+                UserMessage(id="msg_1", role="user", content="First message"),
+                AssistantMessage(id="msg_2", role="assistant", content="Response"),
+                UserMessage(id="msg_3", role="user", content="Already answered"),
+            ],
+            state={},
+            context=[],
+            tools=[],
+            forwarded_props={}
+        )
+
+        events = await collect_events(adk_agent, run_input)
+
+        assert [e.type for e in events] == [
+            EventType.RUN_STARTED,
+            EventType.RUN_FINISHED,
+        ]
 
 
 # Run tests with pytest

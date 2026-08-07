@@ -1163,9 +1163,19 @@ class ADKAgent:
         unseen_messages = await self._get_unseen_messages(input)
 
         if not unseen_messages:
-            # No unseen messages – fall through to normal execution handling
-            async for event in self._start_new_execution(input):
-                yield event
+            # Every message id was already executed — a duplicate POST, not a
+            # new turn. Re-running would duplicate the user's turn; complete
+            # as an empty run instead.
+            yield RunStartedEvent(
+                type=EventType.RUN_STARTED,
+                thread_id=input.thread_id,
+                run_id=input.run_id,
+            )
+            yield RunFinishedEvent(
+                type=EventType.RUN_FINISHED,
+                thread_id=input.thread_id,
+                run_id=input.run_id,
+            )
             return
 
         index = 0
@@ -2501,12 +2511,16 @@ class ADKAgent:
                     new_message = function_response_content
                     tool_only_invocation_id = input.run_id
             else:
-                # No tool results, just use the user message
-                # If user_message is None (e.g., unseen_messages was empty because all were
-                # already processed), fall back to extracting the latest user message from input.messages
-                if user_message is None and input.messages:
-                    user_message = await self._convert_latest_message(input, input.messages)
+                # No tool results, just use the user message. Deliberately no
+                # fallback to input.messages — re-extracting an already-
+                # processed user message re-executes an answered turn.
                 new_message = user_message
+
+            if new_message is None and not active_tool_results:
+                # Nothing executable — end cleanly instead of crashing in the
+                # runner ("Both invocation_id and new_message are None").
+                await event_queue.put(None)
+                return
 
             # Create a single shared set for tracking tool call IDs emitted by ClientProxyTool.
             # All ClientProxyToolsets in this run reference this set so the EventTranslator

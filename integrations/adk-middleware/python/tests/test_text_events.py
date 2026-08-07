@@ -9,8 +9,18 @@ import pytest
 
 from ag_ui.core import RunAgentInput, UserMessage
 from ag_ui_adk import ADKAgent
+from ag_ui_adk.session_manager import SessionManager
 from google.adk.agents import Agent
 from google.genai import types
+
+
+@pytest.fixture(autouse=True)
+def _reset_session_manager():
+    """Tests here reuse thread/message ids; without a reset the singleton
+    marks them processed and later run() calls no-op as duplicate POSTs."""
+    SessionManager.reset_instance()
+    yield
+    SessionManager.reset_instance()
 
 
 async def test_message_events(llmock_server=None):
