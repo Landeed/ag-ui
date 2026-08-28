@@ -66,13 +66,11 @@ class ExecutionState:
         """Cancel the execution and clean up resources."""
         logger.info(f"Cancelling execution for thread {self.thread_id}")
 
-        # Cancel the background task
+        # asyncio.wait, not `await self.task`: a caller's own cancellation or
+        # timeout must be neither forwarded into the cleanup nor swallowed.
         if not self.task.done():
             self.task.cancel()
-            try:
-                await self.task
-            except asyncio.CancelledError:
-                pass
+            await asyncio.wait({self.task})
 
         self.is_complete = True
 

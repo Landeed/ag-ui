@@ -7,6 +7,11 @@ import asyncio
 import logging
 import time
 
+# session.state key + cap for the durable processed-message-id mirror. Newest
+# ids are kept; a very long thread only loses dedup for its oldest turns.
+PROCESSED_MESSAGE_IDS_STATE_KEY = "processed_message_ids"
+MAX_PERSISTED_PROCESSED_MESSAGE_IDS = 1000
+
 logger = logging.getLogger(__name__)
 
 # Keys used to store AG-UI metadata in session state for recovery after restart
@@ -89,6 +94,12 @@ class SessionManager:
         self._session_keys: Set[str] = set()  # "app_name:session_id" keys
         self._user_sessions: Dict[str, Set[str]] = {}  # user_id -> set of session_keys
         self._processed_message_ids: Dict[str, Set[str]] = {}
+        # Durable dedup: ids are mirrored into session.state so a pod restart,
+        # cross-replica reconnect, or LRU eviction can't turn an already-executed
+        # turn back into an "unseen" one (duplicate LLM run + duplicate charge).
+        self._processed_ids_hydrated: Set[str] = set()
+        self._processed_ids_hydrating: Dict[str, "asyncio.Future[None]"] = {}
+        self._processed_ids_dirty: Dict[str, Set[str]] = {}
         self._hitl_preserved_since: Dict[str, float] = {}  # session_key -> first preservation timestamp
 
         self._cleanup_task: Optional[asyncio.Task] = None
@@ -696,6 +707,8 @@ class SessionManager:
         """Remove session tracking."""
         self._session_keys.discard(session_key)
         self._processed_message_ids.pop(session_key, None)
+        self._processed_ids_hydrated.discard(session_key)
+        self._processed_ids_dirty.pop(session_key, None)
         self._hitl_preserved_since.pop(session_key, None)
 
         if user_id in self._user_sessions:
@@ -718,10 +731,89 @@ class SessionManager:
     ) -> None:
         session_key = self._make_session_key(app_name, session_id)
         processed_ids = self._processed_message_ids.setdefault(session_key, set())
+        dirty_ids = self._processed_ids_dirty.setdefault(session_key, set())
 
         for message_id in message_ids:
-            if message_id:
+            if message_id and message_id not in processed_ids:
                 processed_ids.add(message_id)
+                dirty_ids.add(message_id)
+
+    async def hydrate_processed_message_ids(
+        self,
+        app_name: str,
+        session_id: str,
+        backend_session_id: str,
+        user_id: str,
+    ) -> None:
+        """Merge durably stored processed ids into memory, once per session."""
+        session_key = self._make_session_key(app_name, session_id)
+        if session_key in self._processed_ids_hydrated:
+            return
+        # Concurrent callers await the in-flight hydration rather than reading
+        # the still-empty set while the first one's DB round-trip is pending.
+        in_flight = self._processed_ids_hydrating.get(session_key)
+        if in_flight is not None:
+            await in_flight
+            return
+        future: "asyncio.Future[None]" = asyncio.get_running_loop().create_future()
+        self._processed_ids_hydrating[session_key] = future
+        try:
+            stored = await self.get_state_value(
+                session_id=backend_session_id,
+                app_name=app_name,
+                user_id=user_id,
+                key=PROCESSED_MESSAGE_IDS_STATE_KEY,
+                default=[],
+            )
+            if stored:
+                self._processed_message_ids.setdefault(session_key, set()).update(
+                    mid for mid in stored if mid
+                )
+            self._processed_ids_hydrated.add(session_key)
+        except Exception as exc:
+            # Fail open to the in-memory set; the next call retries hydration.
+            logger.warning(f"Failed to hydrate processed message ids for {session_key}: {exc}")
+        finally:
+            self._processed_ids_hydrating.pop(session_key, None)
+            future.set_result(None)
+
+    async def persist_processed_message_ids(
+        self,
+        app_name: str,
+        session_id: str,
+        backend_session_id: str,
+        user_id: str,
+    ) -> None:
+        """Write ids marked since the last persist into session.state (bounded)."""
+        session_key = self._make_session_key(app_name, session_id)
+        dirty_ids = self._processed_ids_dirty.get(session_key)
+        if not dirty_ids:
+            return
+        pending = set(dirty_ids)
+        try:
+            stored = await self.get_state_value(
+                session_id=backend_session_id,
+                app_name=app_name,
+                user_id=user_id,
+                key=PROCESSED_MESSAGE_IDS_STATE_KEY,
+                default=[],
+            ) or []
+            merged = [mid for mid in stored if mid not in pending]
+            merged.extend(sorted(pending))
+            if len(merged) > MAX_PERSISTED_PROCESSED_MESSAGE_IDS:
+                merged = merged[-MAX_PERSISTED_PROCESSED_MESSAGE_IDS:]
+            success = await self.set_state_value(
+                session_id=backend_session_id,
+                app_name=app_name,
+                user_id=user_id,
+                key=PROCESSED_MESSAGE_IDS_STATE_KEY,
+                value=merged,
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to persist processed message ids for {session_key}: {exc}")
+            return
+        if success:
+            dirty_ids.difference_update(pending)
     
     async def _remove_oldest_user_session(self, user_id: str):
         """Remove the oldest session for a user based on lastUpdateTime."""

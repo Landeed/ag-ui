@@ -371,6 +371,8 @@ class ADKAgent:
         # Tool execution tracking — keyed by (thread_id, user_id) to avoid cross-user collisions
         self._active_executions: Dict[Tuple[str, str], ExecutionState] = {}
         self._execution_timeout = execution_timeout_seconds
+        # ADK's own toolset close timeout is 10s.
+        self._cancel_unwind_timeout = 30.0
         self._tool_timeout = tool_timeout_seconds
         self._max_concurrent = max_concurrent_executions
         self._execution_lock = asyncio.Lock()
@@ -1469,6 +1471,14 @@ class ADKAgent:
         return None
     
     
+    async def _persist_processed_message_ids(self, app_name: str, thread_id: str, user_id: str) -> None:
+        backend_session_id = self._get_backend_session_id(thread_id, user_id)
+        if not backend_session_id:
+            return
+        await self._session_manager.persist_processed_message_ids(
+            app_name, thread_id, backend_session_id, user_id
+        )
+
     async def _get_unseen_messages(self, input: RunAgentInput) -> List[Any]:
         """Return messages that have not yet been processed for this session.
 
@@ -1481,6 +1491,12 @@ class ADKAgent:
 
         app_name = self._get_app_name(input)
         session_id = input.thread_id
+        user_id = self._get_user_id(input)
+        backend_session_id = self._get_backend_session_id(session_id, user_id)
+        if backend_session_id:
+            await self._session_manager.hydrate_processed_message_ids(
+                app_name, session_id, backend_session_id, user_id
+            )
         processed_ids = self._session_manager.get_processed_message_ids(app_name, session_id)
 
         # Filter out all processed messages, maintaining chronological order
@@ -1565,6 +1581,7 @@ class ADKAgent:
             tool_message_ids = self._collect_message_ids(actual_tool_messages)
             if tool_message_ids:
                 self._session_manager.mark_messages_processed(app_name, thread_id, tool_message_ids)
+                await self._persist_processed_message_ids(app_name, thread_id, self._get_user_id(input))
                 logger.debug(
                     "Marked %d synthetic tool result messages as processed for thread %s",
                     len(tool_message_ids),
@@ -1756,6 +1773,15 @@ class ADKAgent:
                 # Check if execution is stale
                 if execution.is_stale(self._execution_timeout):
                     logger.error(f"Execution timed out for thread {execution.thread_id}")
+                    # Left alone the model keeps generating and persisting
+                    # with nobody reading.
+                    try:
+                        async with asyncio.timeout(self._cancel_unwind_timeout):
+                            await execution.cancel()
+                    except Exception as cancel_error:
+                        logger.warning(
+                            f"Could not cancel timed-out execution for thread {execution.thread_id}: {cancel_error}"
+                        )
                     yield RunErrorEvent(
                         type=EventType.RUN_ERROR,
                         message="Execution timed out",
@@ -1829,13 +1855,29 @@ class ADKAgent:
                 # Check if there's an existing execution for this thread+user and wait for it
                 existing_execution = self._active_executions.get(exec_key)
 
-            # If there was an existing execution, wait for it to complete
-            if existing_execution and not existing_execution.is_complete:
+            # If there was an existing execution, wait for it to complete.
+            # asyncio.wait, not `await task`: a leftover cancelled execution
+            # must not re-raise its CancelledError as this run's.
+            if (
+                existing_execution
+                and not existing_execution.is_complete
+                and asyncio.isfuture(existing_execution.task)
+                and not existing_execution.task.done()
+            ):
                 logger.debug(f"Waiting for existing execution to complete for thread {input.thread_id}")
                 try:
-                    await existing_execution.task
-                except Exception as e:
-                    logger.debug(f"Previous execution completed with error: {e}")
+                    async with asyncio.timeout(self._cancel_unwind_timeout):
+                        await asyncio.wait({existing_execution.task})
+                except TimeoutError:
+                    raise RuntimeError(
+                        "Previous execution is still stopping; retry shortly"
+                    ) from None
+                if existing_execution.task.cancelled():
+                    logger.debug(f"Previous execution was cancelled for thread {input.thread_id}")
+                elif existing_execution.task.exception() is not None:
+                    logger.debug(
+                        f"Previous execution completed with error: {existing_execution.task.exception()}"
+                    )
             
             # Start background execution
             execution = await self._start_background_execution(
@@ -1879,6 +1921,11 @@ class ADKAgent:
             logger.debug(f"Finished iterating over _stream_events for execution {execution.thread_id}")
             logger.debug(f"Finished streaming events for execution {execution.thread_id}")
 
+            # Flush ids marked during the run (tool_call_ids, trailing batch) only
+            # now that the runner has exited: a session.state write while it runs
+            # triggers ADK's stale-session reload, which drops temp: keys mid-turn.
+            await self._persist_processed_message_ids(app_name, input.thread_id, user_id)
+
             # Emit RUN_FINISHED
             logger.debug(f"Emitting RUN_FINISHED for thread {input.thread_id}, run {input.run_id}")
             yield RunFinishedEvent(
@@ -1899,12 +1946,22 @@ class ADKAgent:
             async with self._execution_lock:
                 if exec_key in self._active_executions:
                     execution = self._active_executions[exec_key]
-                    execution.is_complete = True
+                    if not execution.is_complete and not execution.task.done():
+                        # Consumer left while the ADK task is still generating:
+                        # keep it registered so it stays cancellable and a later
+                        # run waits for it instead of running a second Runner.
+                        logger.info(
+                            "Consumer left before execution finished for thread %s; "
+                            "execution stays registered until it ends or is cancelled",
+                            input.thread_id,
+                        )
+                    else:
+                        execution.is_complete = True
 
-                    # Check if session has pending tool calls before cleanup
-                    has_pending = await self._has_pending_tool_calls(input.thread_id, user_id)
-                    if not has_pending:
-                        del self._active_executions[exec_key]
+                        # Check if session has pending tool calls before cleanup
+                        has_pending = await self._has_pending_tool_calls(input.thread_id, user_id)
+                        if not has_pending:
+                            del self._active_executions[exec_key]
     
     @staticmethod
     def _collect_output_schema_agent_names(agent: Any, result: Optional[set] = None) -> set:
@@ -2284,10 +2341,24 @@ class ADKAgent:
                 message_ids = self._collect_message_ids(tool_messages)
                 if message_ids:
                     self._session_manager.mark_messages_processed(app_name, input.thread_id, message_ids)
+                # The trailing batch (e.g. the user message after HITL results)
+                # executes in this run too, so it must be durable before it runs.
+                if message_batch:
+                    batch_ids = self._collect_message_ids(message_batch)
+                    if batch_ids:
+                        self._session_manager.mark_messages_processed(app_name, input.thread_id, batch_ids)
             elif unseen_messages:
                 message_ids = self._collect_message_ids(unseen_messages)
                 if message_ids:
                     self._session_manager.mark_messages_processed(app_name, input.thread_id, message_ids)
+            # Persist before executing so a re-POST after a restart/replica
+            # switch is deduped even if this run dies mid-flight. Re-refresh
+            # afterwards: this write bumps update_time, and a later append_event
+            # with the older session object would be stale on ADK >= 1.27.
+            await self._persist_processed_message_ids(app_name, input.thread_id, user_id)
+            refreshed_session = await self._session_manager.get_session(backend_session_id, app_name, user_id)
+            if refreshed_session:
+                session = refreshed_session
 
             # Convert user messages first (if any)
             # Note: We pass unseen_messages which is already set from message_batch or _get_unseen_messages
@@ -3017,6 +3088,31 @@ class ADKAgent:
                     session_id=backend_session_id,
                 )
     
+    async def cancel_execution(self, input: RunAgentInput) -> bool:
+        """Cancel the background execution for this input's thread and user.
+
+        A consumer that stops iterating ``run()`` does not stop the ADK task.
+        Returns True if a running execution was cancelled.
+        """
+        user_id = self._get_user_id(input)
+        exec_key = (input.thread_id, user_id)
+        async with self._execution_lock:
+            execution = self._active_executions.get(exec_key)
+            if execution is None:
+                return False
+            if execution.task.done():
+                # Outlived its consumer and finished on its own.
+                execution.is_complete = True
+                if not await self._has_pending_tool_calls(input.thread_id, user_id):
+                    del self._active_executions[exec_key]
+                return False
+        await execution.cancel()
+        async with self._execution_lock:
+            if self._active_executions.get(exec_key) is execution:
+                del self._active_executions[exec_key]
+        logger.info("Cancelled execution for thread %s", input.thread_id)
+        return True
+
     async def _cleanup_stale_executions(self):
         """Clean up stale executions."""
         stale_keys: List[Tuple[str, str]] = []
@@ -3026,10 +3122,18 @@ class ADKAgent:
                 stale_keys.append(exec_key)
 
         for exec_key in stale_keys:
-            execution = self._active_executions.pop(exec_key)
-            await execution.cancel()
-            thread_id, _uid = exec_key
-            logger.info(f"Cleaned up stale execution for thread {thread_id}")
+            execution = self._active_executions.get(exec_key)
+            if execution is None:
+                continue
+            try:
+                async with asyncio.timeout(self._cancel_unwind_timeout):
+                    await execution.cancel()
+            except Exception as cancel_error:
+                # Still running: keep it registered so it stays cancellable.
+                logger.warning(f"Stale execution for thread {exec_key[0]} did not stop: {cancel_error}")
+                continue
+            self._active_executions.pop(exec_key, None)
+            logger.info(f"Cleaned up stale execution for thread {exec_key[0]}")
 
     async def close(self):
         """Clean up resources including active executions."""
